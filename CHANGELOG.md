@@ -5,11 +5,31 @@ minor releases may contain breaking API changes. Migration notes will call those
 
 ## Unreleased
 
+## [0.3.0] - 2026-12-29
+
 ### Added
 
+- Prediction attempt identifiers, terminal outcomes and separate reporting for joined, opaque
+  and measured work.
+- Intent promotion with independent cancellation, a reserved concurrency slot and byte limits.
+- Optional request-scoped read coalescing and streaming without retaining every event.
+- Bundle size checks and compatibility checks for CommonJS and ES modules.
 - First-class Vinext support through `@inttegro/cogni-vinext`, backed by the same public
   `next/link` and `next/navigation` contract as the Next.js adapter and verified by a standalone
   Vinext application that does not install `next`.
+
+### Changed
+
+- Browser learning captures context at admission, groups routes without retaining raw paths,
+  batches updates and limits the time spent waiting for calibration.
+- Route adapters no longer start a prediction on click or credit opaque router prefetches as hits.
+
+### Migration
+
+- Count the terminal result once per attempt. A reuse request during execution can still fail.
+  Separate in-flight joins from predictions that were ready before demand.
+- Use measured bytes for byte reuse. Estimates are available separately. Set a route template
+  when the default path depth is too coarse for browser learning.
 
 ## [0.2.0] - 2026-11-26
 

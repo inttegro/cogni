@@ -7,7 +7,7 @@
     "build": "tsc --project tsconfig.json"
   },
   "dependencies": {
-    "@inttegro/cogni-server": "0.1.0"
+    "@inttegro/cogni-server": "0.3.0"
   },
   "devDependencies": {
     "typescript": "^5.9.3"

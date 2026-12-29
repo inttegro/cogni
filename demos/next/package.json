@@ -7,9 +7,9 @@
     "dev": "next dev"
   },
   "dependencies": {
-    "@inttegro/cogni-client": "0.1.0",
-    "@inttegro/cogni-next": "0.1.0",
-    "@inttegro/cogni-react": "0.1.0",
+    "@inttegro/cogni-client": "0.3.0",
+    "@inttegro/cogni-next": "0.3.0",
+    "@inttegro/cogni-react": "0.3.0",
     "next": "16.4.6",
     "react": "19.2.8",
     "react-dom": "19.2.8"

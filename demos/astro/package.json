@@ -8,8 +8,8 @@
     "dev": "astro dev"
   },
   "dependencies": {
-    "@inttegro/cogni-astro": "0.1.0",
-    "@inttegro/cogni-client": "0.1.0",
+    "@inttegro/cogni-astro": "0.3.0",
+    "@inttegro/cogni-client": "0.3.0",
     "astro": "7.4.13"
   },
   "devDependencies": {
