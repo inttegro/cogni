@@ -40,6 +40,8 @@ export interface PredictionCandidate {
 }
 
 export interface PredictionWorkResult {
+  /** The transport cannot prove consumption (for example an opaque router cache). */
+  unobservable?: boolean;
   /** Actual bytes transferred by predictive work when known. */
   bytes?: number;
   /** False when the host cache was already warm and no material work occurred. */
@@ -47,6 +49,10 @@ export interface PredictionWorkResult {
 }
 
 export interface PredictionExecution {
+  /** Scoped to the loader generation, safe to retain across invalidation. */
+  readonly attemptId?: number;
+  readonly markReused?: () => boolean;
+  readonly cancel?: () => void;
   candidate: Readonly<RequiredPredictionCandidate>;
   signal: AbortSignal;
   startedAt: number;
@@ -62,12 +68,17 @@ export type PredictionOutcome =
   "reused" | "missed" | "failed" | "cancelled" | "expired" | "rejected";
 
 export type PredictionRejectionReason =
-  "below_quality_gate" | "disposed" | "queue_full";
+  "below_quality_gate" | "disposed" | "queue_full" | "byte_budget";
 
 export type PredictionCancellationReason =
   "cancelled_by_host" | "coordinator_disposed" | "superseded_by_committed_action";
 
 export interface PredictionTerminalResult {
+  /** Local to the owning coordinator. Never a URL or subject identifier. */
+  attemptId?: number;
+  bytesMeasured?: boolean;
+  unobservable?: boolean;
+  joined?: boolean;
   candidate: Readonly<RequiredPredictionCandidate>;
   outcome: PredictionOutcome;
   acceptedAt: number;
@@ -119,6 +130,9 @@ export interface PredictionLifecycleEvent<
     | "deduplicated",
 > {
   type: Type;
+  attemptId?: number;
+  /** Present exactly once per generation, including rejection. */
+  terminal?: Readonly<PredictionTerminalResult>;
   at: number;
   candidate: Readonly<RequiredPredictionCandidate>;
   materialWork?: boolean;
@@ -144,6 +158,9 @@ export interface PredictionQualitySnapshot {
   cancelledWithoutWork: number;
   expiredWithoutWork: number;
   rejected: number;
+  estimatedBytes?: number;
+  unobservable?: number;
+  joined?: number;
   totalBytes: number;
   reusedBytes: number;
   reuseRate: number | null;
@@ -256,6 +273,10 @@ export interface ScheduledPrediction {
 }
 
 export interface PredictionSchedulerOptions {
+  /** Set false for an instrumented first-claim control group. */
+  promoteIntent?: boolean;
+  maxPending?: number;
+  calibrationTimeoutMs?: number;
   coordinator?: import("./coordinator").PredictionCoordinator;
   coordinatorOptions?: PredictionCoordinatorOptions;
   /** Candidate calibration and outcome learning applied by the scheduler. */
@@ -268,6 +289,8 @@ export interface PredictionSchedulerOptions {
 
 /** Runtime boundary for automatic probability calibration and outcome learning. */
 export interface PredictionCalibrationController {
+  /** Freeze source context at scheduling time, even across a later navigation. */
+  capture?(candidate: Readonly<PredictionCandidate>): PredictionCalibrationController;
   calibrate(
     candidate: Readonly<PredictionCandidate>,
   ): Promise<Readonly<PredictionCandidate>>;
@@ -279,6 +302,9 @@ export interface PredictionCoordinatorOptions {
   highCostMinimumProbability?: number;
   maxConcurrent?: number;
   maxQueued?: number;
+  /** Keep capacity for priority intent when idle traffic is heavy. */
+  reserveForIntent?: boolean;
+  maxInFlightBytes?: number;
   maxHistory?: number;
   runtime?: PredictionRuntime;
   onEvent?: PredictionEventListener;

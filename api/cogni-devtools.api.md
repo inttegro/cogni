@@ -171,13 +171,19 @@ export interface CogniDevtoolsTrace {
     // (undocumented)
     attempt: number;
     // (undocumented)
+    attemptId?: number;
+    // (undocumented)
     bytes: number;
+    // (undocumented)
+    bytesMeasured?: boolean;
     // (undocumented)
     candidate: Readonly<PredictionCandidate>;
     // (undocumented)
     firstAt: number;
     // (undocumented)
     id: string;
+    // (undocumented)
+    joined?: boolean;
     // (undocumented)
     lastAt: number;
     // (undocumented)
@@ -188,6 +194,8 @@ export interface CogniDevtoolsTrace {
     startMode?: string;
     // (undocumented)
     state: CogniDevtoolsTraceState;
+    // (undocumented)
+    unobservable?: boolean;
 }
 
 // @public (undocumented)

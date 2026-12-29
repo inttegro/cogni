@@ -172,7 +172,9 @@ export class PredictionCoordinator {
     // Warning: (ae-forgotten-export) The symbol "PredictionCoordinatorOptions_2" needs to be exported by the entry point index.d.ts
     constructor(options?: PredictionCoordinatorOptions_2);
     // (undocumented)
-    cancel(key: string): void;
+    cancel(key: string, options?: {
+        pendingOnly?: boolean;
+    }): void;
     // (undocumented)
     dispose(): void;
     // (undocumented)
@@ -257,7 +259,9 @@ export class PredictionScheduler {
     // Warning: (ae-forgotten-export) The symbol "PredictionSchedulerOptions_2" needs to be exported by the entry point index.d.ts
     constructor(options?: PredictionSchedulerOptions_2);
     // (undocumented)
-    cancel(key: string): void;
+    cancel(key: string, options?: {
+        pendingOnly?: boolean;
+    }): void;
     // (undocumented)
     get coordinator(): PredictionCoordinator;
     // (undocumented)

@@ -124,12 +124,23 @@ export class CogniDevtoolsRecorder implements CogniDevtoolsStore {
 
   #recordCoordinator(event: PredictionEvent): void {
     this.#appendEntry("coordinator", event);
-    const trace = this.#traceFor(event.candidate, event.type === "accepted", event.at);
+    const trace = this.#traceFor(
+      event.candidate,
+      event.type === "accepted" || event.type === "rejected",
+      event.at,
+    );
     trace.lastAt = event.at;
     const state = stateForCoordinatorEvent(event.type);
     if (state) trace.state = state;
     if (event.materialWork !== undefined) trace.materialWork = event.materialWork;
     if (event.bytes !== undefined) trace.bytes = event.bytes;
+    if (event.attemptId !== undefined) trace.attemptId = event.attemptId;
+    if (event.terminal) {
+      trace.candidate = event.terminal.candidate;
+      trace.unobservable = event.terminal.unobservable ?? false;
+      trace.joined = event.terminal.joined ?? false;
+      trace.bytesMeasured = event.terminal.bytesMeasured ?? false;
+    }
     if (event.reason !== undefined) trace.reason = event.reason;
     if (state && TERMINAL_STATES.has(state)) this.#finish(trace);
     this.#notify();
@@ -303,10 +314,18 @@ function eventDetails(
 
 function summarize(traces: readonly CogniDevtoolsTrace[]): CogniDevtoolsSummary {
   const terminal = traces.filter((trace) => TERMINAL_STATES.has(trace.state));
-  const material = terminal.filter((trace) => trace.materialWork);
+  const material = terminal.filter(
+    (trace) => trace.materialWork && !trace.unobservable,
+  );
   const reused = material.filter((trace) => trace.state === "reused");
-  const totalBytes = material.reduce((sum, trace) => sum + trace.bytes, 0);
-  const reusedBytes = reused.reduce((sum, trace) => sum + trace.bytes, 0);
+  const totalBytes = material.reduce(
+    (sum, trace) => sum + (trace.bytesMeasured ? trace.bytes : 0),
+    0,
+  );
+  const reusedBytes = reused.reduce(
+    (sum, trace) => sum + (trace.bytesMeasured ? trace.bytes : 0),
+    0,
+  );
   const expectedReuseRate =
     material.length === 0
       ? null

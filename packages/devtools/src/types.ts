@@ -38,6 +38,10 @@ export interface CogniDevtoolsTrace {
   lastAt: number;
   materialWork: boolean;
   bytes: number;
+  bytesMeasured?: boolean;
+  unobservable?: boolean;
+  joined?: boolean;
+  attemptId?: number;
   startMode?: string;
   reason?: string;
 }

@@ -40,6 +40,10 @@ interface PredictionRecord {
   controller: AbortController;
   materialWork: boolean;
   bytes: number;
+  bytesMeasured: boolean;
+  unobservable: boolean;
+  abandoned?: boolean;
+  joined?: boolean;
   startedAt?: number;
   loadedAt?: number;
   reusedAt?: number;
@@ -64,9 +68,19 @@ export class PredictionCoordinator {
   readonly #history: HistoryEntry[] = [];
   #sequence = 0;
   #running = 0;
+  #abandoned = 0;
+  #inFlightBytes = 0;
+  readonly #byteLimit: number;
+  readonly #reserveForIntent: boolean;
   #disposed = false;
 
   constructor(options: PredictionCoordinatorOptions = {}) {
+    this.#reserveForIntent = options.reserveForIntent ?? false;
+    this.#byteLimit = finiteNonNegative(
+      options.maxInFlightBytes,
+      Number.MAX_SAFE_INTEGER,
+      "maxInFlightBytes",
+    );
     this.#minimumProbability = probabilityOption(
       options.minimumProbability,
       DEFAULT_MINIMUM_PROBABILITY,
@@ -108,8 +122,25 @@ export class PredictionCoordinator {
     const candidate = normalizeCandidate(candidateInput);
     const existing = this.#active.get(candidate.key);
     if (existing) {
+      // A coordinator slot may still be pending after scheduler admission.
+      // Let qualified intent use the reserved slot, retaining the original TTL.
+      if (
+        existing.status === "queued" &&
+        candidate.priority > existing.candidate.priority &&
+        candidate.estimatedBytes <= this.#byteLimit &&
+        candidate.probability >=
+          (candidate.cost === "high"
+            ? this.#highCostMinimumProbability
+            : this.#minimumProbability)
+      ) {
+        existing.candidate = candidate;
+        existing.bytes = candidate.estimatedBytes;
+        existing.loader = loader;
+        this.#drain();
+      }
       this.#emit({
         type: "deduplicated",
+        attemptId: existing.sequence,
         at: this.#runtime.now(),
         candidate: existing.candidate,
       });
@@ -128,7 +159,9 @@ export class PredictionCoordinator {
       return this.#rejectedHandle(candidate, "below_quality_gate");
     }
 
-    if (this.#running >= this.#maxConcurrent && this.#queue.length >= this.#maxQueued) {
+    if (candidate.estimatedBytes > this.#byteLimit)
+      return this.#rejectedHandle(candidate, "byte_budget");
+    if (!this.#canStart(candidate) && this.#queue.length >= this.#maxQueued) {
       return this.#rejectedHandle(candidate, "queue_full");
     }
 
@@ -147,6 +180,8 @@ export class PredictionCoordinator {
       controller: new AbortController(),
       materialWork: false,
       bytes: candidate.estimatedBytes,
+      bytesMeasured: false,
+      unobservable: false,
       expiryTask: null,
       completion,
       resolveCompletion,
@@ -158,7 +193,12 @@ export class PredictionCoordinator {
       Math.max(0, record.deadlineAt - this.#runtime.now()),
       () => this.#expire(record),
     );
-    this.#emit({ type: "accepted", at: acceptedAt, candidate });
+    this.#emit({
+      type: "accepted",
+      attemptId: record.sequence,
+      at: acceptedAt,
+      candidate,
+    });
     this.#drain();
     return this.#handle(record, true, false);
   }
@@ -172,26 +212,20 @@ export class PredictionCoordinator {
       return false;
     }
 
-    if (record.reusedAt === undefined) {
-      record.reusedAt = this.#runtime.now();
-      this.#emit({
-        type: "reused",
-        at: record.reusedAt,
-        candidate: record.candidate,
-        materialWork: record.materialWork,
-        bytes: record.bytes,
-      });
-    }
-
+    if (record.unobservable) return false;
+    // Demand may join a still-running loader. Only completion can establish its outcome.
+    if (record.status === "running") record.joined = true;
+    record.reusedAt ??= this.#runtime.now();
     if (record.status === "waiting_for_reuse") {
       this.#finalize(record, "reused");
     }
     return true;
   }
 
-  cancel(key: string): void {
+  cancel(key: string, options?: { pendingOnly?: boolean }): void {
     const record = this.#active.get(key);
-    if (record) this.#cancel(record, "cancelled_by_host");
+    if (record && (!options?.pendingOnly || record.status === "queued"))
+      this.#cancel(record, "cancelled_by_host");
   }
 
   quality(filter: PredictionQualityFilter = {}): PredictionQualitySnapshot {
@@ -204,6 +238,9 @@ export class PredictionCoordinator {
     let cancelledWithoutWork = 0;
     let expiredWithoutWork = 0;
     let rejected = 0;
+    let estimatedBytes = 0,
+      unobservable = 0,
+      joined = 0;
     let totalBytes = 0;
     let reusedBytes = 0;
 
@@ -216,12 +253,18 @@ export class PredictionCoordinator {
         if (entry.materialWork) cancelledWithWork += 1;
         else cancelledWithoutWork += 1;
       }
+      if (entry.unobservable) {
+        unobservable++;
+        continue;
+      }
+      if (entry.joined) joined++;
       if (entry.materialWork) {
         materialOutcomes += 1;
-        totalBytes += entry.bytes;
+        if (entry.bytesMeasured) totalBytes += entry.bytes;
+        else estimatedBytes += entry.bytes;
         if (entry.outcome === "reused") {
           reused += 1;
-          reusedBytes += entry.bytes;
+          if (entry.bytesMeasured) reusedBytes += entry.bytes;
         } else if (entry.outcome === "missed") {
           missed += 1;
         } else if (entry.outcome === "failed") {
@@ -241,6 +284,9 @@ export class PredictionCoordinator {
       expiredWithoutWork,
       rejected,
       totalBytes,
+      estimatedBytes,
+      unobservable,
+      joined,
       reusedBytes,
       reuseRate: materialOutcomes === 0 ? null : reused / materialOutcomes,
       byteReuseRate: totalBytes === 0 ? null : reusedBytes / totalBytes,
@@ -273,8 +319,13 @@ export class PredictionCoordinator {
         return record.status;
       },
       completion: record.completion,
-      markReused: () => this.markReused(record.candidate.key),
-      cancel: () => this.cancel(record.candidate.key),
+      markReused: () =>
+        this.#active.get(record.candidate.key) === record &&
+        this.markReused(record.candidate.key),
+      cancel: () => {
+        if (this.#active.get(record.candidate.key) === record)
+          this.#cancel(record, "cancelled_by_host");
+      },
     };
   }
 
@@ -286,6 +337,7 @@ export class PredictionCoordinator {
     const result: PredictionTerminalResult = {
       candidate,
       outcome: "rejected",
+      attemptId: this.#sequence++,
       acceptedAt: at,
       completedAt: at,
       materialWork: false,
@@ -293,7 +345,14 @@ export class PredictionCoordinator {
       reason,
     };
     this.#recordHistory(result);
-    this.#emit({ type: "rejected", at, candidate, reason });
+    this.#emit({
+      type: "rejected",
+      at,
+      candidate,
+      reason,
+      terminal: result,
+      attemptId: result.attemptId!,
+    });
     return {
       candidate,
       accepted: false,
@@ -303,6 +362,17 @@ export class PredictionCoordinator {
       markReused: () => false,
       cancel: () => undefined,
     };
+  }
+
+  #canStart(candidate: RequiredPredictionCandidate): boolean {
+    const reserved =
+      this.#reserveForIntent && candidate.trigger === "idle" && this.#maxConcurrent > 1
+        ? 1
+        : 0;
+    return (
+      this.#running < this.#maxConcurrent - reserved &&
+      this.#inFlightBytes + candidate.estimatedBytes <= this.#byteLimit
+    );
   }
 
   #drain(): void {
@@ -315,7 +385,9 @@ export class PredictionCoordinator {
     );
 
     while (this.#running < this.#maxConcurrent && this.#queue.length > 0) {
-      const record = this.#queue.shift();
+      const index = this.#queue.findIndex((record) => this.#canStart(record.candidate));
+      if (index < 0) return;
+      const [record] = this.#queue.splice(index, 1);
       if (!record || record.status !== "queued") continue;
       if (this.#runtime.now() >= record.deadlineAt) {
         this.#finalize(record, "expired");
@@ -331,8 +403,10 @@ export class PredictionCoordinator {
     record.startedAt = startedAt;
     record.materialWork = true;
     this.#running += 1;
+    this.#inFlightBytes += record.candidate.estimatedBytes;
     this.#emit({
       type: "started",
+      attemptId: record.sequence,
       at: startedAt,
       candidate: record.candidate,
       materialWork: true,
@@ -343,6 +417,11 @@ export class PredictionCoordinator {
     try {
       loading = Promise.resolve(
         record.loader({
+          attemptId: record.sequence,
+          markReused: () =>
+            this.#active.get(record.candidate.key) === record &&
+            this.markReused(record.candidate.key),
+          cancel: () => this.#cancel(record, "cancelled_by_host"),
           candidate: record.candidate,
           signal: record.controller.signal,
           startedAt,
@@ -350,8 +429,7 @@ export class PredictionCoordinator {
       );
     } catch (error) {
       this.#finalize(record, "failed", undefined, error);
-      this.#running -= 1;
-      this.#drain();
+      this.#release(record);
       return;
     }
 
@@ -362,25 +440,35 @@ export class PredictionCoordinator {
         this.#finalize(record, "failed", undefined, error);
       })
       .finally(() => {
-        this.#running -= 1;
-        this.#drain();
+        if (record.abandoned) this.#abandoned--;
+        else this.#release(record);
       });
+  }
+
+  #release(record: PredictionRecord): void {
+    this.#running--;
+    this.#inFlightBytes -= record.candidate.estimatedBytes;
+    this.#drain();
   }
 
   #loaded(record: PredictionRecord, result: PredictionWorkResult | void): void {
     if (record.status === "terminal") return;
     record.loadedAt = this.#runtime.now();
     record.materialWork = result?.materialWork ?? true;
+    record.bytesMeasured = result?.bytes !== undefined;
+    record.unobservable = result?.unobservable === true;
     record.bytes = finiteNonNegative(result?.bytes, record.bytes, "bytes");
     record.status = "waiting_for_reuse";
     this.#emit({
       type: "loaded",
+      attemptId: record.sequence,
       at: record.loadedAt,
       candidate: record.candidate,
       materialWork: record.materialWork,
       bytes: record.bytes,
     });
-    if (record.reusedAt !== undefined) this.#finalize(record, "reused");
+    if (record.unobservable || !record.materialWork) this.#finalize(record, "expired");
+    else if (record.reusedAt !== undefined) this.#finalize(record, "reused");
   }
 
   #expire(record: PredictionRecord): void {
@@ -390,7 +478,6 @@ export class PredictionCoordinator {
       this.#finalize(record, "expired");
       return;
     }
-    if (record.reusedAt !== undefined) return;
     record.controller.abort("prediction horizon expired");
     this.#finalize(record, record.materialWork ? "missed" : "expired");
   }
@@ -409,6 +496,11 @@ export class PredictionCoordinator {
     error?: unknown,
   ): void {
     if (record.status === "terminal") return;
+    // Bound the number of uncooperative transports outside the normal pool.
+    const abandon =
+      record.status === "running" &&
+      record.controller.signal.aborted &&
+      this.#abandoned < this.#maxConcurrent;
     record.status = "terminal";
     if (record.expiryTask !== null) {
       record.expiryTask.cancel();
@@ -419,6 +511,14 @@ export class PredictionCoordinator {
     const result: PredictionTerminalResult = {
       candidate: record.candidate,
       outcome,
+      attemptId: record.sequence,
+      bytesMeasured: record.bytesMeasured,
+      unobservable: record.unobservable,
+      joined:
+        record.reusedAt !== undefined &&
+        (record.loadedAt === undefined ||
+          record.reusedAt < record.loadedAt ||
+          record.joined === true),
       acceptedAt: record.acceptedAt,
       completedAt,
       materialWork: record.materialWork,
@@ -433,6 +533,8 @@ export class PredictionCoordinator {
     record.resolveCompletion(result);
     this.#emit({
       type: eventTypeForOutcome(outcome),
+      terminal: result,
+      attemptId: record.sequence,
       at: completedAt,
       candidate: record.candidate,
       materialWork: result.materialWork,
@@ -440,6 +542,11 @@ export class PredictionCoordinator {
       ...(reason === undefined ? {} : { reason }),
       ...(error === undefined ? {} : { error }),
     });
+    if (abandon) {
+      this.#abandoned++;
+      record.abandoned = true;
+      this.#release(record);
+    }
   }
 
   #removeFromQueue(record: PredictionRecord): void {

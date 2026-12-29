@@ -140,9 +140,10 @@ describe("PredictionCoordinator", () => {
     expect(coordinator.quality()).toMatchObject({
       materialOutcomes: 1,
       missed: 1,
-      totalBytes: 2_048,
+      totalBytes: 0,
+      estimatedBytes: 2_048,
       reuseRate: 0,
-      byteReuseRate: 0,
+      byteReuseRate: null,
     });
     vi.useRealTimers();
   });
@@ -153,9 +154,8 @@ describe("PredictionCoordinator", () => {
       materialWork: false,
     }));
 
-    await vi.waitFor(() => expect(handle.status).toBe("waiting_for_reuse"));
-    handle.markReused();
     await handle.completion;
+    expect(handle.markReused()).toBe(false);
     expect(coordinator.quality()).toMatchObject({
       outcomes: 1,
       materialOutcomes: 0,

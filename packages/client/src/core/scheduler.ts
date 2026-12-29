@@ -30,18 +30,24 @@ const SYSTEM_RUNTIME: PredictionSchedulerRuntime = {
   },
 };
 
-interface ScheduledRecord {
+interface Claim {
   candidate: Readonly<PredictionCandidate>;
-  readonly loader: PredictionLoader;
-  readonly options: RequiredScheduleOptions;
-  readonly sequence: number;
+  loader: PredictionLoader;
+  options: RequiredScheduleOptions;
   eligibleAt: number;
   forceAt: number | undefined;
+  calibration: PredictionCalibrationController | undefined;
+  urgent: boolean;
+}
+interface ScheduledRecord extends Claim {
+  readonly claims: Set<Claim>;
+  owner: Claim;
+  revision: number;
+  readonly sequence: number;
   readonly started: Promise<PredictionHandle | null>;
   readonly resolveStarted: (handle: PredictionHandle | null) => void;
   status: ScheduledPredictionStatus;
   starting: boolean;
-  urgent: boolean;
   prediction: PredictionHandle | undefined;
 }
 
@@ -72,12 +78,22 @@ export class PredictionScheduler {
   #foregroundActivity: number;
   #environmentAllowed: boolean;
   #sequence = 0;
+  #wakeAt = Infinity;
+  readonly #maxPending: number;
+  readonly #timeout: number;
   #wakeTask: PredictionScheduledTask | null = null;
   #idleTask: PredictionScheduledTask | null = null;
   #idleRecord: ScheduledRecord | null = null;
+  readonly #promote: boolean;
   #disposed = false;
 
   constructor(options: PredictionSchedulerOptions = {}) {
+    this.#promote = options.promoteIntent ?? true;
+    this.#maxPending = nonNegativeInteger(options.maxPending ?? 64, "maxPending");
+    this.#timeout = nonNegativeFinite(
+      options.calibrationTimeoutMs ?? 8,
+      "calibrationTimeoutMs",
+    );
     this.#runtime = options.runtime ?? SYSTEM_RUNTIME;
     this.#coordinator =
       options.coordinator ??
@@ -112,39 +128,59 @@ export class PredictionScheduler {
     loader: PredictionLoader,
     scheduleOptions: PredictionScheduleOptions = {},
   ): ScheduledPrediction {
+    if (this.#disposed) return cancelledSchedule(candidateInput);
     const existing = this.#pending.get(candidateInput.key);
-    if (existing) {
-      this.#emit({
-        type: "schedule_deduplicated",
-        at: this.#runtime.now(),
-        candidate: existing.candidate,
-      });
-      return this.#handle(existing);
-    }
-
-    if (this.#disposed) {
-      return cancelledSchedule(candidateInput);
-    }
-
     const options = normalizeScheduleOptions(scheduleOptions);
     const scheduledAt = this.#runtime.now();
+    const candidate = Object.freeze({ ...candidateInput });
+    let calibration = this.#calibration;
+    try {
+      calibration = calibration?.capture?.(candidate) ?? calibration;
+    } catch {
+      calibration = undefined;
+    }
+    const claim: Claim = {
+      candidate,
+      loader,
+      options,
+      eligibleAt: scheduledAt + options.delayMs,
+      forceAt:
+        options.maxDeferMs === undefined ? undefined : scheduledAt + options.maxDeferMs,
+      calibration,
+      urgent: false,
+    };
+    if (existing) {
+      // The pending limit counts distinct keys. Even a single slot can be promoted.
+      if (existing.claims.size >= 64) return cancelledSchedule(candidate);
+      this.#emit({ type: "schedule_deduplicated", at: scheduledAt, candidate });
+      existing.claims.add(claim);
+      this.#choose(existing);
+      return this.#handle(existing, claim);
+    }
+    if (this.#pending.size >= this.#maxPending) {
+      const last = [...this.#pending.values()].sort(compareRecords).at(-1);
+      if (
+        !last ||
+        last.urgent ||
+        (last.candidate.priority ?? 0) >= (candidate.priority ?? 0)
+      )
+        return cancelledSchedule(candidate);
+      this.#cancelPending(last, "cancelled_by_host");
+    }
     let resolveStarted!: (handle: PredictionHandle | null) => void;
     const started = new Promise<PredictionHandle | null>((resolve) => {
       resolveStarted = resolve;
     });
     const record: ScheduledRecord = {
-      candidate: Object.freeze({ ...candidateInput }),
-      loader,
-      options,
+      ...claim,
+      owner: claim,
+      claims: new Set([claim]),
+      revision: 0,
       sequence: this.#sequence++,
-      eligibleAt: scheduledAt + options.delayMs,
-      forceAt:
-        options.maxDeferMs === undefined ? undefined : scheduledAt + options.maxDeferMs,
       started,
       resolveStarted,
       status: "pending",
       starting: false,
-      urgent: false,
       prediction: undefined,
     };
     this.#pending.set(record.candidate.key, record);
@@ -156,8 +192,9 @@ export class PredictionScheduler {
       eligibleAt: record.eligibleAt,
       ...(record.forceAt === undefined ? {} : { forceAt: record.forceAt }),
     });
-    this.#pump();
-    return this.#handle(record);
+    if (record.eligibleAt < this.#wakeAt || (record.forceAt ?? Infinity) < this.#wakeAt)
+      this.#pump();
+    return this.#handle(record, claim);
   }
 
   setForegroundActivity(count: number): void {
@@ -172,7 +209,10 @@ export class PredictionScheduler {
     if (previous > 0 && count === 0) {
       const now = this.#runtime.now();
       for (const record of this.#pending.values()) {
-        if (!record.urgent) record.eligibleAt = now + record.options.delayMs;
+        for (const claim of record.claims)
+          if (!claim.urgent && claim.options.idle && claim.forceAt === undefined)
+            claim.eligibleAt = now + claim.options.delayMs;
+        record.eligibleAt = record.owner.eligibleAt;
       }
     }
     this.#pump();
@@ -190,24 +230,25 @@ export class PredictionScheduler {
     if (becameAllowed) {
       const now = this.#runtime.now();
       for (const record of this.#pending.values()) {
-        if (record.urgent) continue;
-        record.eligibleAt = now + record.options.delayMs;
-        record.forceAt =
-          record.options.maxDeferMs === undefined
-            ? undefined
-            : now + record.options.maxDeferMs;
+        for (const claim of record.claims) {
+          if (claim.urgent) continue;
+          claim.eligibleAt = now + claim.options.delayMs;
+          if (claim.options.maxDeferMs !== undefined)
+            claim.forceAt = now + claim.options.maxDeferMs;
+        }
+        Object.assign(record, record.owner);
       }
     }
     this.#pump();
   }
 
-  cancel(key: string): void {
+  cancel(key: string, options?: { pendingOnly?: boolean }): void {
     const record = this.#pending.get(key);
     if (record) {
       this.#cancelPending(record, "cancelled_by_host");
       return;
     }
-    this.#coordinator.cancel(key);
+    this.#coordinator.cancel(key, options);
   }
 
   dispose(): void {
@@ -226,55 +267,85 @@ export class PredictionScheduler {
     return () => this.#listeners.delete(listener);
   }
 
-  #handle(record: ScheduledRecord): ScheduledPrediction {
+  #choose(record: ScheduledRecord): void {
+    let best: Claim | undefined;
+    for (const c of record.claims) {
+      if (!this.#promote && best && !c.urgent) continue;
+      if (
+        !best ||
+        Number(c.urgent) > Number(best.urgent) ||
+        (c.urgent === best.urgent &&
+          ((c.candidate.priority ?? 0) > (best.candidate.priority ?? 0) ||
+            ((c.candidate.priority ?? 0) === (best.candidate.priority ?? 0) &&
+              c.eligibleAt < best.eligibleAt)))
+      )
+        best = c;
+    }
+    if (!best || (record.owner === best && record.urgent === best.urgent)) return;
+    this.#cancelIdleFor(record);
+    record.revision++;
+    record.starting = false;
+    record.owner = best;
+    Object.assign(record, best);
+    this.#pump();
+  }
+
+  #handle(record: ScheduledRecord, claim: Claim): ScheduledPrediction {
     return {
       get candidate() {
-        return record.candidate;
+        return claim.candidate;
       },
       get status() {
-        return record.status;
+        return record.claims.has(claim) ? record.status : "cancelled";
       },
       started: record.started,
       startNow: () => {
-        if (record.status !== "pending") return;
-        record.urgent = true;
+        if (record.status !== "pending" || !record.claims.has(claim)) return;
+        claim.urgent = true;
         this.#emit({
           type: "schedule_escalated",
           at: this.#runtime.now(),
-          candidate: record.candidate,
+          candidate: claim.candidate,
         });
-        this.#cancelIdleFor(record);
-        this.#pump();
+        this.#choose(record);
       },
       cancel: () => {
-        if (record.status === "pending") {
-          this.#cancelPending(record, "cancelled_by_host");
-        } else {
-          record.prediction?.cancel();
+        if (!record.claims.delete(claim)) return;
+        if (record.claims.size) {
+          if (record.status === "pending") this.#choose(record);
+          return;
         }
+        if (record.status === "pending")
+          this.#cancelPending(record, "cancelled_by_host");
+        else record.prediction?.cancel();
       },
     };
   }
 
   #pump(): void {
-    this.#cancelWake();
-    if (this.#disposed || !this.#environmentAllowed) return;
+    if (this.#disposed || !this.#environmentAllowed) {
+      this.#cancelWake();
+      return;
+    }
 
     const now = this.#runtime.now();
     const records = [...this.#pending.values()].sort(compareRecords);
     let nextWakeAt = Number.POSITIVE_INFINITY;
 
     for (const record of records) {
-      if (
-        record.status !== "pending" ||
-        record.starting ||
-        this.#idleRecord === record
-      ) {
+      if (record.status !== "pending" || record.starting) {
         continue;
       }
 
-      if (!record.urgent && now < record.eligibleAt) {
-        nextWakeAt = Math.min(nextWakeAt, record.eligibleAt);
+      if (
+        !record.urgent &&
+        now < Math.min(record.eligibleAt, record.forceAt ?? Infinity)
+      ) {
+        nextWakeAt = Math.min(
+          nextWakeAt,
+          record.eligibleAt,
+          record.forceAt ?? Infinity,
+        );
         continue;
       }
 
@@ -292,6 +363,7 @@ export class PredictionScheduler {
       }
 
       if (record.options.idle && !record.urgent && !forced) {
+        nextWakeAt = Math.min(nextWakeAt, record.forceAt ?? Infinity);
         if (this.#idleTask === null) this.#scheduleIdle(record);
         continue;
       }
@@ -302,8 +374,12 @@ export class PredictionScheduler {
       );
     }
 
+    if (this.#wakeAt === nextWakeAt) return;
+    this.#cancelWake();
     if (Number.isFinite(nextWakeAt)) {
+      this.#wakeAt = nextWakeAt;
       this.#wakeTask = this.#runtime.schedule(Math.max(0, nextWakeAt - now), () => {
+        this.#wakeAt = Infinity;
         this.#wakeTask = null;
         this.#pump();
       });
@@ -312,39 +388,77 @@ export class PredictionScheduler {
 
   #scheduleIdle(record: ScheduledRecord): void {
     this.#idleRecord = record;
-    this.#idleTask = this.#runtime.scheduleIdle(record.options.idleTimeoutMs, () => {
-      this.#idleTask = null;
-      this.#idleRecord = null;
-      if (
-        record.status === "pending" &&
-        this.#environmentAllowed &&
-        (this.#foregroundActivity === 0 || record.options.allowDuringForeground)
-      ) {
-        this.#start(record, "idle");
-      }
-      this.#pump();
-    });
+    this.#idleTask = this.#runtime.scheduleIdle(
+      Math.min(
+        record.options.idleTimeoutMs,
+        (record.forceAt ?? Infinity) - this.#runtime.now(),
+      ),
+      () => {
+        this.#idleTask = null;
+        this.#idleRecord = null;
+        if (
+          record.status === "pending" &&
+          this.#environmentAllowed &&
+          (this.#foregroundActivity === 0 || record.options.allowDuringForeground)
+        ) {
+          this.#start(record, "idle");
+        }
+        this.#pump();
+      },
+    );
   }
 
   #start(record: ScheduledRecord, mode: PredictionSchedulerStartMode): void {
     if (record.status !== "pending" || record.starting) return;
     this.#cancelIdleFor(record);
-    if (this.#calibration === undefined) {
+    if (!record.calibration) {
       this.#finishStart(record, mode, record.candidate);
       return;
     }
-
     record.starting = true;
-    void this.#calibration
-      .calibrate(record.candidate)
-      .then((candidate) => {
-        const calibrated =
-          candidate.key === record.candidate.key
-            ? Object.freeze({ ...candidate })
-            : record.candidate;
-        this.#finishStart(record, mode, calibrated);
-      })
-      .catch(() => this.#finishStart(record, mode, record.candidate));
+    const revision = record.revision;
+    const original = record.candidate;
+    const finish = (candidate = original) => {
+      timer.cancel();
+      if (
+        record.status !== "pending" ||
+        revision !== record.revision ||
+        !record.starting
+      )
+        return;
+      record.starting = false;
+      record.revision++;
+      if (
+        !this.#environmentAllowed ||
+        (this.#foregroundActivity > 0 &&
+          !record.options.allowDuringForeground &&
+          !record.urgent &&
+          (record.forceAt === undefined || this.#runtime.now() < record.forceAt))
+      ) {
+        this.#pump();
+        return;
+      }
+      this.#finishStart(
+        record,
+        mode,
+        candidate.key === original.key &&
+          Number.isFinite(candidate.probability) &&
+          candidate.probability >= 0 &&
+          candidate.probability <= 1
+          ? Object.freeze({
+              ...original,
+              probability: candidate.probability,
+              ...(candidate.calibration ? { calibration: candidate.calibration } : {}),
+            })
+          : original,
+      );
+    };
+    const timer = this.#runtime.schedule(this.#timeout, () => finish());
+    try {
+      void record.calibration.calibrate(original).then(finish, () => finish());
+    } catch {
+      finish();
+    }
   }
 
   #finishStart(
@@ -363,12 +477,24 @@ export class PredictionScheduler {
       candidate: record.candidate,
       mode,
     });
-    const prediction = this.#coordinator.predict(record.candidate, record.loader);
+    const prediction = this.#coordinator.predict(record.candidate, (execution) => {
+      // Queueing can outlive a permission/environment or foreground change.
+      if (
+        this.#disposed ||
+        !this.#environmentAllowed ||
+        (this.#foregroundActivity > 0 &&
+          !record.options.allowDuringForeground &&
+          !record.urgent &&
+          (record.forceAt === undefined || this.#runtime.now() < record.forceAt))
+      )
+        return Promise.resolve({ materialWork: false });
+      return record.loader(execution);
+    });
     record.prediction = prediction;
     record.resolveStarted(prediction);
-    if (this.#calibration !== undefined) {
+    if (record.calibration && !prediction.deduplicated && prediction.accepted) {
       void prediction.completion
-        .then((result) => this.#calibration?.observe(result))
+        .then((result) => record.calibration?.observe(result))
         .catch(() => undefined);
     }
   }
@@ -403,6 +529,7 @@ export class PredictionScheduler {
   }
 
   #cancelWake(): void {
+    this.#wakeAt = Infinity;
     this.#wakeTask?.cancel();
     this.#wakeTask = null;
   }
