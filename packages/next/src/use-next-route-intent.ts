@@ -68,11 +68,11 @@ export function useNextRouteIntent({
       const candidate = createNextRouteCandidate(href, trigger, candidateOptions);
       const scheduled = scheduler.schedule(
         candidate,
-        async ({ signal }) => {
+        async ({ signal, cancel: cancelAttempt }) => {
           if (signal.aborted) return { materialWork: false };
 
           const invalidate = () => {
-            cancel();
+            cancelAttempt?.();
             onInvalidateRef.current?.();
           };
           const customPrefetch = prefetchRouteRef.current;
@@ -80,7 +80,7 @@ export function useNextRouteIntent({
             return customPrefetch(href, { signal, onInvalidate: invalidate });
           }
 
-          prefetchWithNextRouter(router, href, invalidate);
+          return prefetchWithNextRouter(router, href, invalidate, signal);
         },
         {
           delayMs: immediate ? 0 : hoverDelayMs,
@@ -135,14 +135,15 @@ export function useNextRouteIntent({
   );
 
   const commit = useCallback(() => {
-    const scheduled = start("click", true);
-    if (!scheduled) return;
-    if (scheduledRef.current === scheduled) scheduledRef.current = null;
-
-    void scheduled.started.then((handle) => {
-      handle?.markReused();
-    });
-  }, [start]);
+    const scheduled = scheduledRef.current;
+    scheduledRef.current = null;
+    if (scheduled?.status === "pending") scheduled.cancel();
+    // A cold click is normal demand. Only earlier, completed work can be warm.
+    if (scheduled?.status === "started")
+      void scheduled.started.then((handle) => {
+        if (handle?.status === "waiting_for_reuse") handle.markReused();
+      });
+  }, []);
 
   useEffect(
     () => cancel,

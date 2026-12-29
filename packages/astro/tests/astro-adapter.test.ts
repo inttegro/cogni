@@ -102,8 +102,12 @@ describe("AstroPredictionRuntime", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(events.some((event) => event.type === "reused")).toBe(true);
+    expect(events.some((event) => event.type === "reused")).toBe(false);
+    history.replaceState(null, "", "/orders");
     document.dispatchEvent(new Event("astro:page-load"));
+    await Promise.resolve();
+    expect(events.filter((event) => event.type === "reused")).toHaveLength(1);
+    history.replaceState(null, "", "/");
     expect(scheduler.foregroundActivity).toBe(0);
     runtime.dispose();
     scheduler.dispose();

@@ -47,7 +47,7 @@ export function useNextDelegatedRouteIntent({
         return customPrefetch(href, { signal, onInvalidate: invalidate });
       }
 
-      prefetchWithNextRouter(router, href, invalidate);
+      return prefetchWithNextRouter(router, href, invalidate, signal);
     },
     [router],
   );

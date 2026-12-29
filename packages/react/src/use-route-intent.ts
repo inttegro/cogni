@@ -120,14 +120,15 @@ export function useRouteIntent({
   );
 
   const commit = useCallback(() => {
-    const scheduled = start("click", true);
-    if (!scheduled) return;
-    if (scheduledRef.current === scheduled) scheduledRef.current = null;
-
-    void scheduled.started.then((handle) => {
-      handle?.markReused();
-    });
-  }, [start]);
+    const scheduled = scheduledRef.current;
+    scheduledRef.current = null;
+    if (scheduled?.status === "pending") scheduled.cancel();
+    // A cold click is normal demand. Only earlier, completed work can be warm.
+    if (scheduled?.status === "started")
+      void scheduled.started.then((handle) => {
+        if (handle?.status === "waiting_for_reuse") handle.markReused();
+      });
+  }, []);
 
   const identityInitializedRef = useRef(false);
   useEffect(() => {

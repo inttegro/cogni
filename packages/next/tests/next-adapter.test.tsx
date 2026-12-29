@@ -113,7 +113,7 @@ describe("PredictiveLink", () => {
     expect(nextMocks.prefetch).not.toHaveBeenCalled();
   });
 
-  it("escalates direct intent and records reuse on committed navigation", async () => {
+  it("escalates intent without asserting reuse for an opaque router cache", async () => {
     const events: PredictionEvent[] = [];
     const scheduler = new PredictionScheduler({
       coordinatorOptions: {
@@ -135,7 +135,7 @@ describe("PredictiveLink", () => {
       await Promise.resolve();
     });
 
-    expect(events.some((event) => event.type === "reused")).toBe(true);
+    expect(events.some((event) => event.type === "reused")).toBe(false);
   });
 
   it("does not report reuse for a modified click", async () => {
@@ -256,10 +256,11 @@ describe("useNextDelegatedRouteIntent", () => {
     );
 
     await act(async () => {
-      expect(await actions.current?.markReused("/orders")).toBe(true);
+      expect(await actions.current?.markReused("/orders")).toBe(false);
       await Promise.resolve();
     });
-    expect(events.some((event) => event.type === "reused")).toBe(true);
+    expect(events.some((event) => event.type === "reused")).toBe(false);
+    scheduler.dispose();
   });
 
   it("forwards an injected full-route prefetch for discovered links", () => {

@@ -62,7 +62,7 @@ describe("TanStack Router PredictiveLink", () => {
     });
 
     fireEvent.mouseEnter(screen.getByRole("link", { name: "Orders" }));
-    act(() => vi.advanceTimersByTime(75));
+    await act(async () => vi.advanceTimersByTimeAsync(75).then(() => {}));
     expect(preloadRoute).toHaveBeenCalledWith({ to: "/orders" });
     expect(events).not.toContain("reused");
 

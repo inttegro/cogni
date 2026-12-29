@@ -298,7 +298,8 @@ describe("React hooks", () => {
     });
 
     await act(async () => {
-      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(events).toContain("loaded");
       hook.result.current.commit();
       await Promise.resolve();
     });
@@ -360,6 +361,8 @@ describe("delegated route intent", () => {
       signal: expect.any(AbortSignal),
     });
 
+    await vi.advanceTimersByTimeAsync(0);
+    expect(events).toContain("loaded");
     fireEvent.click(nestedLabel);
     expect(navigationIntent).toHaveBeenCalledWith(
       expect.objectContaining({ href: "/orders", trigger: "click" }),

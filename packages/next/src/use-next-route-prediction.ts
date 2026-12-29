@@ -47,7 +47,7 @@ export function useNextRoutePrediction({
         return prefetchRoute(href, { signal, onInvalidate: invalidate });
       }
 
-      prefetchWithNextRouter(router, href, invalidate);
+      return prefetchWithNextRouter(router, href, invalidate, signal);
     },
     [href, onInvalidate, prefetchRoute, router],
   );
@@ -55,12 +55,12 @@ export function useNextRoutePrediction({
   return useScheduledPrediction(candidate, loader, schedule);
 }
 
-/** Escalates a scheduled route and records reuse by the committed navigation. */
+/** Records reuse of a ready custom route after the host confirms consumption. */
 export async function markRoutePredictionReused(
   scheduled: ScheduledPrediction | null,
 ): Promise<boolean> {
   if (!scheduled) return false;
-  scheduled.startNow();
+  if (scheduled.status !== "started") return false;
   const handle = await scheduled.started;
-  return handle?.markReused() ?? false;
+  return handle?.status === "waiting_for_reuse" && handle.markReused();
 }

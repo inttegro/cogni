@@ -97,9 +97,9 @@ export function useDelegatedRouteIntent(
     const active = activeRef.current.get(href);
     if (!active) return false;
 
-    active.scheduled.startNow();
+    if (active.scheduled.status !== "started") return false;
     const handle = await active.scheduled.started;
-    return handle?.markReused() ?? false;
+    return handle?.status === "waiting_for_reuse" && handle.markReused();
   }, []);
 
   useEffect(() => {

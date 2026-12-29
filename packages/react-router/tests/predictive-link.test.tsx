@@ -101,7 +101,7 @@ describe("React Router PredictiveLink", () => {
     );
 
     fireEvent.pointerEnter(screen.getByRole("link", { name: "Orders" }));
-    act(() => vi.advanceTimersByTime(75));
+    await act(async () => vi.advanceTimersByTimeAsync(75).then(() => {}));
     expect(prefetchRoute).toHaveBeenCalledWith("/orders", {
       signal: expect.any(AbortSignal),
     });

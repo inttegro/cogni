@@ -231,28 +231,29 @@ export class AstroPredictionRuntime {
     this.#cancelFor(anchor);
   };
 
+  #prepared: ActiveRoutePrediction | undefined;
   readonly #handleBeforePreparation = (event: AstroBeforePreparationEvent): void => {
-    const to = event.to;
-    if (!to) return;
-
-    const route = normalizeAstroRoute(to.href, this.#document.location.href);
-    const active = [...this.#active.values()].find(
-      (prediction) => prediction.route === route,
+    const route =
+      event.to && normalizeAstroRoute(event.to.href, this.#document.location.href);
+    this.#prepared = [...this.#active.values()].find(
+      (prediction) =>
+        prediction.route === route && prediction.scheduled.status === "started",
     );
-    if (active) {
-      active.scheduled.startNow();
-      void active.scheduled.started
-        .then((handle) => {
-          handle?.markReused();
-        })
-        .catch((error: unknown) => this.#reportError(error));
-    }
-
     this.#scheduler.setForegroundActivity(1);
   };
 
   readonly #handlePageLoad = (): void => {
+    const prepared = this.#prepared;
+    this.#prepared = undefined;
     this.#scheduler.setForegroundActivity(0);
+    const href = this.#document.location.href;
+    if (prepared && prepared.route === normalizeAstroRoute(href, href)) {
+      void prepared.scheduled.started
+        .then((handle) => {
+          if (handle?.status === "waiting_for_reuse") handle.markReused();
+        })
+        .catch((error: unknown) => this.#reportError(error));
+    }
   };
 
   #schedule(

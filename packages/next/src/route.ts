@@ -38,8 +38,33 @@ export function prefetchWithNextRouter(
   router: unknown,
   href: string,
   onInvalidate: () => void,
-): void {
-  (router as PublicNextRouter).prefetch(href, { onInvalidate });
+  signal: AbortSignal,
+): Promise<PredictionWorkResult> {
+  // AUTO has no completion or consumption callback. Hold admission for a
+  // bounded interval rather than claiming that synchronous dispatch is warm.
+  return new Promise((resolve, reject) => {
+    const done = () => {
+      doneCleanup();
+      resolve({ unobservable: true });
+    };
+    const timer = setTimeout(done, 5000);
+    signal.addEventListener("abort", done, { once: true });
+    try {
+      (router as PublicNextRouter).prefetch(href, {
+        onInvalidate: () => {
+          done();
+          onInvalidate();
+        },
+      });
+    } catch (error) {
+      doneCleanup();
+      reject(error);
+    }
+    function doneCleanup() {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+    }
+  });
 }
 
 export function createNextRouteCandidate(

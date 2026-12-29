@@ -45,9 +45,9 @@ export function useCogniPrediction({
   );
   const markReused = useCallback(async () => {
     if (!scheduled) return false;
-    scheduled.startNow();
+    if (scheduled.status !== "started") return false;
     const handle = await scheduled.started;
-    return handle?.markReused() ?? false;
+    return handle?.status === "waiting_for_reuse" && handle.markReused();
   }, [scheduled]);
   const cancel = useCallback(() => scheduled?.cancel(), [scheduled]);
 
