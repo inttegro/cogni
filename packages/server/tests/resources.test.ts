@@ -22,6 +22,41 @@ const capabilities: BackendCapabilities = {
 };
 
 describe("Prediction resource executor", () => {
+  it("shares only validated reads in the same request and host scope", async () => {
+    const resolve = vi.fn(async () => ({ payload: { ok: true } }));
+    const validate = vi.fn((p: Readonly<Record<string, unknown>>) => ({
+      account: String(p.account),
+    }));
+    const registry = new PredictionResourceRegistry();
+    registry.register("orders", {
+      resolve,
+      validate,
+      coalesceKey: ({ parameters }) => String(parameters.account),
+    });
+    const executor = createPredictionExecutor({ registry, capabilities });
+    const request = batch(
+      ["one", "one", "two"].map((account, i) =>
+        candidate(
+          String(i),
+          "orders",
+          {},
+          { resource: { name: "orders", cache_key: "index", parameters: { account } } },
+        ),
+      ),
+    );
+    const events = await collect(executor.execute(input(request)));
+    expect(validate).toHaveBeenCalledTimes(3);
+    expect(resolve).toHaveBeenCalledTimes(2);
+    expect(
+      events
+        .filter((e) => e.type === "prediction.resolved")
+        .map((e) => e.prediction_id)
+        .sort(),
+    ).toEqual(["0", "1", "2"]);
+    await collect(executor.execute(input(request)));
+    expect(resolve).toHaveBeenCalledTimes(4);
+  });
+
   it("validates parameters before acceptance", async () => {
     const resolve = vi.fn(async () => ({ payload: { ok: true } }));
     const registry = new PredictionResourceRegistry<{ accountId: string }>();

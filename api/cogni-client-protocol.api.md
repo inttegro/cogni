@@ -68,6 +68,7 @@ export function createCogniBackendClient(options: CogniBackendClientOptions): Co
 
 // @public (undocumented)
 export interface ExecutePredictionsOptions {
+    collect?: boolean;
     onEvent?: (event: PredictionEvent) => void | Promise<void>;
     // (undocumented)
     signal?: AbortSignal;

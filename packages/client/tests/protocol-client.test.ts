@@ -46,6 +46,24 @@ describe("Cogni backend protocol client", () => {
     );
   });
 
+  it("allows streaming without retaining the event payloads", async () => {
+    const request = await fixture<PredictionBatchRequest>("prediction-request.json");
+    const ndjson = await readFile(
+      new URL("prediction-events.ndjson", fixtureRoot),
+      "utf8",
+    );
+    const client = createCogniBackendClient({
+      routes,
+      fetch: async () =>
+        new Response(ndjson, { headers: { "content-type": "application/x-ndjson" } }),
+    });
+    const onEvent = vi.fn();
+    expect(
+      await client.executePredictions(request, { collect: false, onEvent }),
+    ).toEqual([]);
+    expect(onEvent).toHaveBeenCalledTimes(3);
+  });
+
   it("delivers validated NDJSON events as soon as they arrive", async () => {
     const request = await fixture<PredictionBatchRequest>("prediction-request.json");
     const ndjson = await readFile(

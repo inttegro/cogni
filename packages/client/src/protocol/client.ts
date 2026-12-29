@@ -37,6 +37,8 @@ export interface CogniBackendRoutes {
 }
 
 export interface ExecutePredictionsOptions {
+  /** Set false with onEvent for bounded streaming without collecting payloads. */
+  collect?: boolean;
   signal?: AbortSignal;
   transport?: "json" | "ndjson";
   /** Receives each validated event immediately, including streamed events. */
@@ -128,7 +130,7 @@ export function createCogniBackendClient(
 
       async function receive(value: unknown) {
         const event = sequence.accept(value);
-        events.push(event);
+        if (executionOptions.collect !== false) events.push(event);
         await executionOptions.onEvent?.(event);
       }
 

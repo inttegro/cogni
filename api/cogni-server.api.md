@@ -303,6 +303,7 @@ export interface PredictionResolvedEvent extends EventBase {
 
 // @public (undocumented)
 export interface PredictionResourceDefinition<Context, Parameters extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>> {
+    readonly coalesceKey?: (input: Omit<PredictionResourceInput<Context, Parameters>, "signal">) => string | undefined;
     // (undocumented)
     readonly resolve: (input: PredictionResourceInput<Context, Parameters>) => Awaitable$1<PredictionResourceResult>;
     readonly validate?: (parameters: Readonly<Record<string, unknown>>) => Parameters;

@@ -40,6 +40,10 @@ export interface PredictionResourceDefinition<
     Record<string, unknown>
   >,
 > {
+  /** Opt in only after validating identity, permission and parameters. Scope is one batch. */
+  readonly coalesceKey?: (
+    input: Omit<PredictionResourceInput<Context, Parameters>, "signal">,
+  ) => string | undefined;
   /** Runs before prediction.accepted so invalid input can be rejected cleanly. */
   readonly validate?: (parameters: Readonly<Record<string, unknown>>) => Parameters;
   readonly resolve: (
@@ -194,6 +198,46 @@ export function createPredictionExecutor<Context>(
         }
       }
 
+      const shared = new Map<string, Promise<PredictionEvent>>();
+      const run = (c: PreparedCandidate<Context>) => {
+        const { candidate, definition, parameters } = c;
+        const cacheKey = candidate.resource.cache_key;
+        let scope: string | undefined;
+        try {
+          scope = definition.coalesceKey?.({
+            context: input.context,
+            request: input.request,
+            batch: input.batch,
+            candidate,
+            parameters,
+            cacheKey,
+          });
+        } catch {
+          /* resolve separately */
+        }
+        if (!scope) return executeCandidate(c, input, now);
+        const key = JSON.stringify([
+          candidate.resource.name,
+          cacheKey,
+          candidate.horizon_ms,
+          scope,
+        ]);
+        const existing = shared.get(key);
+        if (existing)
+          return existing.then((event) => {
+            const prediction_id = candidate.prediction_id;
+            return event.type === "prediction.resolved"
+              ? {
+                  ...event,
+                  prediction_id,
+                  work: { ...event.work, material_work: false, bytes: 0 },
+                }
+              : { ...event, prediction_id };
+          });
+        const promise = executeCandidate(c, input, now);
+        shared.set(key, promise);
+        return promise;
+      };
       const running = new Map<symbol, Promise<CandidateCompletion>>();
       let next = 0;
       while (next < prepared.length || running.size > 0) {
@@ -205,7 +249,7 @@ export function createPredictionExecutor<Context>(
           const token = Symbol(candidate.candidate.prediction_id);
           running.set(
             token,
-            executeCandidate(candidate, input, now).then((event) => ({
+            run(candidate).then((event) => ({
               token,
               event,
             })),
