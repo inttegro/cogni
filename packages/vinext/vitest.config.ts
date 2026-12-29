@@ -11,6 +11,18 @@ export default defineConfig({
         find: "@inttegro/cogni-next",
         replacement: path.resolve(packageDirectory, "../next/src/index.ts"),
       },
+      {
+        find: "@inttegro/cogni-client/browser",
+        replacement: path.resolve(packageDirectory, "../client/src/browser.ts"),
+      },
+      {
+        find: "@inttegro/cogni-react",
+        replacement: path.resolve(packageDirectory, "../react/src/index.ts"),
+      },
+      {
+        find: "@inttegro/cogni-client",
+        replacement: path.resolve(packageDirectory, "../client/src/index.ts"),
+      },
     ],
   },
   test: {
