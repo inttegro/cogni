@@ -26,6 +26,7 @@ export interface BrowserPredictionCalibrationOptions {
     opaqueUserKey: string;
     // (undocumented)
     randomUUID?: () => string;
+    routeTemplate?: (pathname: string) => string | undefined;
     // (undocumented)
     storage?: Pick<Storage, "getItem" | "setItem">;
 }

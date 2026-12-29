@@ -177,20 +177,25 @@ export type PredictionCost = "low" | "standard" | "high";
 export type PredictionOutcome = "reused" | "missed" | "failed" | "cancelled" | "expired" | "rejected";
 
 // @public (undocumented)
-export type PredictionRejectionReason = "below_quality_gate" | "disposed" | "queue_full";
+export type PredictionRejectionReason = "below_quality_gate" | "disposed" | "queue_full" | "byte_budget";
 
 // @public (undocumented)
 export interface PredictionTerminalResult {
     // (undocumented)
     acceptedAt: number;
+    attemptId?: number;
     // (undocumented)
     bytes: number;
+    // (undocumented)
+    bytesMeasured?: boolean;
     // (undocumented)
     candidate: Readonly<RequiredPredictionCandidate>;
     // (undocumented)
     completedAt: number;
     // (undocumented)
     error?: unknown;
+    // (undocumented)
+    joined?: boolean;
     // (undocumented)
     loadedAt?: number;
     // (undocumented)
@@ -203,6 +208,8 @@ export interface PredictionTerminalResult {
     reusedAt?: number;
     // (undocumented)
     startedAt?: number;
+    // (undocumented)
+    unobservable?: boolean;
 }
 
 // @public (undocumented)

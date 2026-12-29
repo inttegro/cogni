@@ -11,6 +11,8 @@ export class InMemoryAdaptiveCalibrationStore implements AdaptiveCalibrationStor
   readonly #records = new Map<string, AdaptiveCalibrationRecord>();
   readonly #maxRecords: number;
   readonly #retentionMs: number;
+  #oldest = Infinity;
+  #newest = -Infinity;
 
   constructor(options: AdaptiveCalibrationStoreOptions = {}) {
     this.#maxRecords = positiveInteger(options.maxRecords ?? 2_000, "maxRecords");
@@ -37,18 +39,28 @@ export class InMemoryAdaptiveCalibrationStore implements AdaptiveCalibrationStor
   ): Promise<readonly AdaptiveCalibrationRecord[]> {
     if (updates.length === 0) return [];
     assertUniqueUpdates(updates);
-    const staged = new Map(this.#records);
+
     const nextRecords = updates.map(({ scope, updater }) => {
       const key = adaptiveCalibrationRecordKey(scope);
-      const current = staged.get(key);
+      const current = this.#records.get(key);
       const next = updater(current === undefined ? undefined : { ...current });
       assertRecordMatchesScope(next, scope);
-      staged.set(key, { ...next });
+
       return { ...next };
     });
-    this.#prune(staged);
-    this.#records.clear();
-    for (const [key, record] of staged) this.#records.set(key, record);
+    // Validate the entire batch before committing. Ordinary updates are O(batch).
+    for (const next of nextRecords) {
+      this.#records.set(adaptiveCalibrationRecordKey(next), { ...next });
+      this.#oldest = Math.min(this.#oldest, next.updatedAt);
+      this.#newest = Math.max(this.#newest, next.updatedAt);
+    }
+    if (
+      this.#records.size > this.#maxRecords ||
+      this.#oldest < this.#newest - this.#retentionMs
+    ) {
+      this.#prune(this.#records);
+      this.#bounds();
+    }
     return nextRecords;
   }
 
@@ -61,10 +73,21 @@ export class InMemoryAdaptiveCalibrationStore implements AdaptiveCalibrationStor
         this.#records.delete(key);
       }
     }
+    this.#bounds();
+  }
+
+  #bounds() {
+    this.#newest = -Infinity;
+    this.#oldest = Infinity;
+    for (const r of this.#records.values()) {
+      this.#oldest = Math.min(this.#oldest, r.updatedAt);
+      this.#newest = Math.max(this.#newest, r.updatedAt);
+    }
   }
 
   async clear(): Promise<void> {
     this.#records.clear();
+    this.#bounds();
   }
 
   #prune(records: Map<string, AdaptiveCalibrationRecord>): void {

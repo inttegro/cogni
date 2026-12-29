@@ -84,6 +84,8 @@ export class AdaptivePredictionCalibrator {
     const { result } = observation;
     if (
       !result.materialWork ||
+      result.unobservable ||
+      result.joined ||
       (result.outcome !== "reused" && result.outcome !== "missed")
     ) {
       return false;

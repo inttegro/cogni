@@ -9,7 +9,6 @@ import { InMemoryAdaptiveCalibrationStore } from "./store";
 import type {
   PredictionCalibrationController,
   PredictionCandidate,
-  PredictionTerminalResult,
 } from "../core/types";
 import type {
   AdaptiveCalibrationRecord,
@@ -35,6 +34,8 @@ export interface IndexedDbAdaptiveCalibrationStoreOptions extends AdaptiveCalibr
 export interface BrowserPredictionCalibrationOptions {
   /** Opaque stable key for the currently authenticated account. */
   opaqueUserKey: string;
+  /** Return host-approved, low-cardinality route templates. Never return identifiers. */
+  routeTemplate?: (pathname: string) => string | undefined;
   /** Dependency injection for tests and non-standard browser hosts. */
   indexedDB?: IDBFactory;
   storage?: Pick<Storage, "getItem" | "setItem">;
@@ -245,42 +246,85 @@ export function createBrowserPredictionCalibration(
   }
 
   const calibrator = new AdaptivePredictionCalibrator({
-    namespace: location?.origin ?? "browser",
+    namespace: "delivery-v2:" + (location?.origin ?? "browser"),
     store,
   });
-  const contextKey = () =>
-    location === undefined ? "browser" : `${location.pathname}${location.search}`;
-
-  return {
-    async calibrate(candidate: Readonly<PredictionCandidate>) {
-      try {
-        return (
-          await calibrator.calibrate({
+  // Without an approved taxonomy retain only depth, never raw IDs, filters or query keys.
+  function bucket(value: string) {
+    if (!value.startsWith("/")) return "resource";
+    const path = value.split(/[?#]/, 1)[0]!;
+    return (
+      options.routeTemplate?.(path) ??
+      "depth-" + Math.min(5, path.split("/").filter(Boolean).length)
+    );
+  }
+  const sources = new WeakMap<object, PredictionCalibrationController>();
+  function capture(
+    candidate: Readonly<PredictionCandidate>,
+  ): PredictionCalibrationController {
+    const contextKey = JSON.stringify([
+      bucket(location?.pathname ?? "/"),
+      candidate.policy,
+      candidate.trigger,
+    ]);
+    const destination = bucket(candidate.destination);
+    return {
+      async calibrate(input) {
+        try {
+          const scored = await calibrator.calibrate({
             subjectKey,
-            contextKey: contextKey(),
-            candidate,
-          })
-        ).candidate;
-      } catch {
-        return candidate;
-      }
+            contextKey,
+            candidate: { ...input, destination },
+          });
+          return { ...scored.candidate, destination: input.destination };
+        } catch {
+          return input;
+        }
+      },
+      async observe(result) {
+        try {
+          await calibrator.observe({
+            subjectKey,
+            contextKey,
+            result: { ...result, candidate: { ...result.candidate, destination } },
+          });
+        } catch {
+          /* Best effort only. */
+        }
+      },
+    };
+  }
+  return {
+    capture,
+    async calibrate(candidate) {
+      const controller = capture(candidate);
+      const scored = await controller.calibrate(candidate);
+      sources.set(scored, controller);
+      return scored;
     },
-    async observe(result: Readonly<PredictionTerminalResult>) {
-      try {
-        await calibrator.observe({
-          subjectKey,
-          contextKey: contextKey(),
-          result,
-        });
-      } catch {
-        // Learning is never allowed to interfere with application behavior.
-      }
+    async observe(result) {
+      const source = sources.get(result.candidate);
+      sources.delete(result.candidate);
+      await source?.observe(result);
     },
   };
 }
 
 class FailOpenAdaptiveCalibrationStore implements AdaptiveCalibrationStore {
   #store: AdaptiveCalibrationStore;
+  readonly #recent = new Map<
+    string,
+    { until: number; record: AdaptiveCalibrationRecord }
+  >();
+  readonly #pending = new Map<
+    string,
+    {
+      scope: Readonly<AdaptiveCalibrationScope>;
+      updater: AdaptiveCalibrationRecordUpdater;
+      resolve: (row: AdaptiveCalibrationRecord) => void;
+      reject: (reason: unknown) => void;
+    }[]
+  >();
 
   constructor(
     persistent: AdaptiveCalibrationStore,
@@ -290,25 +334,68 @@ class FailOpenAdaptiveCalibrationStore implements AdaptiveCalibrationStore {
   }
 
   async read(scope: Readonly<AdaptiveCalibrationScope>) {
-    return this.#run((store) => store.read(scope));
+    const key = adaptiveCalibrationRecordKey(scope);
+    const cached = this.#recent.get(key);
+    if (cached && cached.until > Date.now()) return { ...cached.record };
+    const row = await this.#run((store) => store.read(scope));
+    if (row) this.#remember(row);
+    return row;
+  }
+
+  #remember(record: AdaptiveCalibrationRecord) {
+    if (this.#recent.size >= 64) this.#recent.delete(this.#recent.keys().next().value!);
+    this.#recent.set(adaptiveCalibrationRecordKey(record), {
+      until: Date.now() + 30000,
+      record: { ...record },
+    });
   }
 
   async update(
     scope: Readonly<AdaptiveCalibrationScope>,
     updater: AdaptiveCalibrationRecordUpdater,
   ) {
-    return this.#run((store) => store.update(scope, updater));
+    return new Promise<AdaptiveCalibrationRecord>((resolve, reject) => {
+      if (!this.#pending.size) queueMicrotask(() => void this.#flush());
+      const key = adaptiveCalibrationRecordKey(scope);
+      const group = this.#pending.get(key) ?? [];
+      group.push({ scope, updater, resolve, reject });
+      this.#pending.set(key, group);
+    });
+  }
+
+  async #flush() {
+    const groups = [...this.#pending.values()];
+    this.#pending.clear();
+    try {
+      const rows = await this.updateMany(
+        groups.map((group) => ({
+          scope: group[0]!.scope,
+          updater: (current) => {
+            let row = current;
+            for (const op of group) row = op.updater(row);
+            return row!;
+          },
+        })),
+      );
+      groups.forEach((g, i) => g.forEach((op) => op.resolve(rows[i]!)));
+    } catch (error) {
+      for (const group of groups) for (const op of group) op.reject(error);
+    }
   }
 
   async updateMany(updates: readonly AdaptiveCalibrationStoreUpdate[]) {
-    return this.#run((store) => store.updateMany(updates));
+    const rows = await this.#run((store) => store.updateMany(updates));
+    for (const row of rows) this.#remember(row);
+    return rows;
   }
 
   async clearSubject(subjectKey: string, namespace?: string) {
+    this.#recent.clear();
     await this.#run((store) => store.clearSubject(subjectKey, namespace));
   }
 
   async clear() {
+    this.#recent.clear();
     await this.#run((store) => store.clear());
   }
 
@@ -371,6 +458,7 @@ function transactionDone(transaction: IDBTransaction): Promise<void> {
 function deleteCursorMatches(
   request: IDBRequest<IDBCursorWithValue | null>,
   matches: (value: unknown) => boolean = () => true,
+  orderedPrefix = false,
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => {
@@ -380,6 +468,10 @@ function deleteCursorMatches(
         return;
       }
       if (matches(cursor.value)) cursor.delete();
+      else if (orderedPrefix) {
+        resolve();
+        return;
+      }
       cursor.continue();
     };
     request.onerror = () => reject(request.error);
@@ -395,16 +487,20 @@ async function pruneStoredRecords(
   const total = await requestResult(store.count());
   let excess = Math.max(0, total - maxRecords);
   const cutoff = referenceAt - retentionMs;
-  await deleteCursorMatches(store.index("updatedAt").openCursor(), (value) => {
-    const stored = value as StoredCalibrationRecord;
-    if (stored.updatedAt < cutoff) {
-      if (excess > 0) excess -= 1;
+  await deleteCursorMatches(
+    store.index("updatedAt").openCursor(),
+    (value) => {
+      const stored = value as StoredCalibrationRecord;
+      if (stored.updatedAt < cutoff) {
+        if (excess > 0) excess -= 1;
+        return true;
+      }
+      if (excess <= 0) return false;
+      excess -= 1;
       return true;
-    }
-    if (excess <= 0) return false;
-    excess -= 1;
-    return true;
-  });
+    },
+    true,
+  );
 }
 
 function positiveInteger(value: number, name: string): number {
